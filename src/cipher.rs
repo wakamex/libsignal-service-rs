@@ -847,7 +847,8 @@ impl From<SignalProtocolError> for SealedSenderDecryptionError {
 /// A message from a known sender that failed to decrypt, with what a retry request for it needs.
 ///
 /// Signal clients answer a retry request by resending the message, and by resetting the session
-/// if it was the cause. Duplicates, self-sends and plaintext messages never yield one.
+/// if it was the cause. Duplicates, self-sends, plaintext messages, messages that cannot be parsed
+/// and messages from an untrusted identity never yield one.
 #[derive(thiserror::Error)]
 #[error("{error} (sender device {sender_device})")]
 pub struct DecryptionFailure {
@@ -899,27 +900,22 @@ impl FailedMessage<'_> {
                 | SignalProtocolError::UnrecognizedCiphertextVersion(_)
                 | SignalProtocolError::UnrecognizedMessageVersion(_)
                 | SignalProtocolError::SealedSenderSelfSend
+                | SignalProtocolError::UntrustedIdentity(_)
         );
         if !retry || self.message_type == CiphertextMessageType::Plaintext {
+            self.warn(&error);
             return error.into();
         }
         let timestamp = Timestamp::from_epoch_millis(self.timestamp);
         let device = u32::from(self.sender_device);
-        // An unparseable message has no ratchet key: ask without one, as for sender key messages.
+        // A request without a ratchet key is one for a sender key message, so a message too broken to
+        // give its ratchet key gets none.
         let retry_request = DecryptionErrorMessage::for_original(
             self.ciphertext,
             self.message_type,
             timestamp,
             device,
-        )
-        .or_else(|_| {
-            let message = crate::proto::DecryptionErrorMessage {
-                ratchet_key: None,
-                timestamp: Some(self.timestamp),
-                device_id: Some(device),
-            };
-            DecryptionErrorMessage::try_from(message.encode_to_vec().as_slice())
-        });
+        );
         match retry_request {
             Ok(retry_request) => {
                 ServiceError::DecryptionFailed(Box::new(DecryptionFailure {
@@ -934,9 +930,21 @@ impl FailedMessage<'_> {
             },
             Err(retry_error) => {
                 tracing::warn!(%retry_error, "cannot build a retry request");
+                self.warn(&error);
                 error.into()
             },
         }
+    }
+
+    /// The plain error does not say whose message failed, so the log does.
+    fn warn(&self, error: &SignalProtocolError) {
+        tracing::warn!(
+            %error,
+            sender = self.sender.service_id_string(),
+            sender_device = %self.sender_device,
+            timestamp = self.timestamp,
+            "a message failed to decrypt, and is not asked for again"
+        );
     }
 }
 
@@ -1145,7 +1153,7 @@ async fn sealed_sender_decrypt_with_validated_usmc(
 
 #[cfg(test)]
 mod tests {
-    use libsignal_protocol::Aci;
+    use libsignal_protocol::{Aci, IdentityKey, KeyPair};
 
     use super::*;
 
@@ -1188,15 +1196,58 @@ mod tests {
     }
 
     #[test]
-    fn unparseable_messages_ask_without_a_ratchet_key() {
-        let error = failed(b"garbage", CiphertextMessageType::Whisper)
-            .into_error(decrypt_error());
+    fn session_messages_ask_with_their_ratchet_key() {
+        let mut rng = rng();
+        let identity = IdentityKey::new(KeyPair::generate(&mut rng).public_key);
+        let ratchet_key = KeyPair::generate(&mut rng).public_key;
+        let message = SignalMessage::new(
+            4,
+            &[0; 32],
+            None,
+            ratchet_key,
+            0,
+            0,
+            &[0; 16],
+            &identity,
+            &identity,
+            &[],
+        )
+        .unwrap();
+        let error =
+            failed(message.serialized(), CiphertextMessageType::Whisper)
+                .into_error(decrypt_error());
 
         let ServiceError::DecryptionFailed(failure) = error else {
             panic!("expected DecryptionFailed, got {error:?}");
         };
-        assert!(failure.retry_request.ratchet_key().is_none());
+        assert_eq!(failure.retry_request.ratchet_key(), Some(&ratchet_key));
         assert_eq!(failure.retry_request.device_id(), 2);
+    }
+
+    #[test]
+    fn unparseable_messages_ask_for_nothing() {
+        for message_type in [
+            CiphertextMessageType::Whisper,
+            CiphertextMessageType::PreKey,
+        ] {
+            let error =
+                failed(b"garbage", message_type).into_error(decrypt_error());
+            assert!(matches!(error, ServiceError::SignalProtocolError(_)));
+        }
+    }
+
+    #[test]
+    fn untrusted_identities_ask_for_nothing() {
+        let address =
+            ProtocolAddress::new("test".into(), DeviceId::new(2).unwrap());
+        let error = failed(&[], CiphertextMessageType::SenderKey)
+            .into_error(SignalProtocolError::UntrustedIdentity(address));
+        assert!(matches!(
+            error,
+            ServiceError::SignalProtocolError(
+                SignalProtocolError::UntrustedIdentity(_)
+            )
+        ));
     }
 
     #[test]
